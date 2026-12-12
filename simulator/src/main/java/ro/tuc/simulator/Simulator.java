@@ -58,7 +58,7 @@ public final class Simulator {
 
                 // key = device id, so all the measurements of one device go to the same partition (in order).
                 // get() waits until Kafka confirms the message, so "Sent" is printed only for stored messages.
-                producer.send(new ProducerRecord<>(topic, deviceId, json)).get();
+                producer.send(new ProducerRecord<>(topic, deviceId, json)).get(); //topic + cheie + format
                 System.out.println("Sent: " + json);
 
                 // the simulated clock always moves 10 minutes, even when we wait only 1 s (demo mode)
@@ -70,8 +70,15 @@ public final class Simulator {
 
     private static KafkaProducer<String, String> createProducer(String kafkaServers) {
         Properties props = new Properties();
+
+        /*
+        ProducerConfig.BOOTSTRAP_SERVERS_CONFIG      = "bootstrap.servers"
+        ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG   = "key.serializer"
+        ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG = "value.serializer"
+         */
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaServers);
         // the key (device id) and the value (the JSON) are sent as text
+        //srializer folosit cand se publica mesaje pe topic
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         return new KafkaProducer<>(props);
