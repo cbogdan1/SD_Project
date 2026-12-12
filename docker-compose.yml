@@ -4,10 +4,10 @@ services:
     container_name: reverse-proxy
     command:
       - --api.insecure=true
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
-      - --providers.docker.network=app-network
-      - --entrypoints.web.address=:80
+      - --providers.docker=true # citeste configurarea rutelor din label-urile containerelor Docker
+      - --providers.docker.exposedbydefault=false # ia doar containerele cu traefik.enable=true
+      - --providers.docker.network=app-network # retea pentru comunicarea cu containerele
+      - --entrypoints.web.address=:80  # creeaza intrarea numita "web", care asculta pe portul 80
     ports:
       - "80:80"
       - "8082:8080" # Traefik dashboard
@@ -64,6 +64,70 @@ services:
     networks:
       - app-network
 
+  monitoring-db:
+    image: postgres:15-alpine
+    container_name: monitoring-postgres
+    environment:
+      POSTGRES_DB: monitoring_sd
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: root
+    ports:
+      - "5435:5432"
+    volumes:
+      - monitoring-pgdata:/var/lib/postgresql/data
+    healthcheck: *pg-healthcheck
+    networks:
+      - app-network
+
+  # Message broker (A2). KRaft mode = no ZooKeeper: this one node is both the broker and the controller.
+  kafka:
+    image: apache/kafka:3.9.1
+    container_name: kafka
+    ports:
+      - "9092:9092" # for the device simulator, which runs on the host (outside Docker)
+    environment:
+      KAFKA_NODE_ID: 1   #id server
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER #asigneaza rol de controller pe "usa" CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL #asigneaza rol de broker pe "usa" INTERNAL
+      # INTERNAL = for the containers, EXTERNAL = for the host, CONTROLLER = used by KRaft itself
+      #leaga o variabila de un host+port
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093 # NUME://HOST:PORT ## configurare interna pe ce
+      #porturi ascutla serverul de kafka
+
+      # the address Kafka gives back to each client: containers use kafka:29092, the host uses localhost:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      #configurare externa: ce adresa (host+port) primesc clientii ca sa se conecteze la kafka
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      # only one broker, so Kafka's internal topics can keep only 1 copy
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1 # topic-ul intern __consumer_offsets
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1 #  topic-ul intern __transaction_state
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1  # cate copii trebuie sa confirme o scriere în __transaction_state
+      #1 nr de topice( copii)
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    networks:
+      - app-network
+
+  # Kafka UI: web page for browsing Kafka topics, messages and consumer groups (dev/demo tool, not behind Traefik)
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.3.0
+    container_name: kafka-ui
+    ports:
+      - "8085:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - app-network
+
   auth-service:
     # context = project root: the Maven build needs the parent pom.xml and the common module
     build:
@@ -79,27 +143,33 @@ services:
       - JWT_SECRET=${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin}
-      - USER_SERVICE_URL=http://user-service:8080
+      # no URL of user-service: register/delete are synchronized only through the Kafka topic sync-events
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
     depends_on:
       auth-db:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     networks:
       - app-network
     labels:
-      - traefik.enable=true
-      # only login/register are public; /validate and /credentials stay internal
-      - traefik.http.routers.auth.rule=Path(`/auth/login`) || Path(`/auth/register`)
-      - traefik.http.routers.auth.entrypoints=web
+      - traefik.enable=true #marcheaza container gestionat de Traefik
+      # only login/register are public; /validate stays internal
+      - traefik.http.routers.auth.rule=Path(`/auth/login`) || Path(`/auth/register`) #pe auth pune rutele /auth/login si /register
+      - traefik.http.routers.auth.entrypoints=web #leaga auth pe protul web (reverse proxyul)
       - traefik.http.routers.auth.middlewares=auth-strip
-      - traefik.http.middlewares.auth-strip.stripprefix.prefixes=/auth
+      - traefik.http.middlewares.auth-strip.stripprefix.prefixes=/auth #sterge /auth din inceputul pathu lui
+      #Controller-ul din Java nu știe de el: e mapat la /login.
+      #Fara strip, auth-service ar primi /auth/login, nu are asa ceva și ar răspunde 404.
       - traefik.http.services.auth.loadbalancer.server.port=8083
       # Swagger UI and the OpenAPI JSON are public (no token needed)
-      - traefik.http.routers.auth-docs.rule=PathPrefix(`/auth/swagger-ui`) || PathPrefix(`/auth/v3/api-docs`)
-      - traefik.http.routers.auth-docs.entrypoints=web
-      - traefik.http.routers.auth-docs.middlewares=auth-strip
-      # ForwardAuth: Traefik asks auth-service /validate before every /users and /devices request
+      - traefik.http.routers.auth-docs.rule=PathPrefix(`/auth/swagger-ui`) || PathPrefix(`/auth/v3/api-docs`) #pe auth-docs pune rutele /auth/swagger si /v3/api-docs
+      - traefik.http.routers.auth-docs.entrypoints=web #leaga swagger la reverse proxy
+      - traefik.http.routers.auth-docs.middlewares=auth-strip #face strip ca sa se potriveaza pe pathruile din controller
+      # ForwardAuth: Traefik asks auth-service /validate before every /users, /devices and /monitoring request
       - traefik.http.middlewares.jwt-auth.forwardauth.address=http://auth-service:8083/validate
       - traefik.http.middlewares.jwt-auth.forwardauth.authResponseHeaders=X-User-Id,X-User-Role
+      #copiaza headerele cu id-ul si rolul userului din raspunsul /validate in requestul trimis la microserviciu
 
   # no container_name / ports: required so `--scale user-service=N` works; Traefik balances the replicas
   user-service:
@@ -112,10 +182,11 @@ services:
       - DB_USER=postgres
       - DB_PASSWORD=root
       - DB_DBNAME=user_sd
-      - AUTH_SERVICE_URL=http://auth-service:8083
-      - DEVICE_SERVICE_URL=http://device-service:8081
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
     depends_on:
       user-db:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     networks:
       - app-network
@@ -143,8 +214,11 @@ services:
       - DB_USER=postgres
       - DB_PASSWORD=root
       - DB_DBNAME=device_sd
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
     depends_on:
       device-db:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     networks:
       - app-network
@@ -161,6 +235,38 @@ services:
       - traefik.http.routers.devices-docs.entrypoints=web
       - traefik.http.routers.devices-docs.middlewares=devices-strip
 
+  # A2: reads measurements and sync events from Kafka, stores hourly totals, serves them over REST
+  monitoring-service:
+    build:
+      context: .
+      dockerfile: services/monitoring_management/Dockerfile
+    environment:
+      - DB_IP=monitoring-db
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=root
+      - DB_DBNAME=monitoring_sd
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+    depends_on:
+      monitoring-db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - app-network
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.monitoring.rule=PathPrefix(`/monitoring`)
+      - traefik.http.routers.monitoring.entrypoints=web
+      - traefik.http.routers.monitoring.middlewares=jwt-auth,monitoring-strip
+      # controllers are mapped at /consumption, so /monitoring/consumption -> /consumption
+      - traefik.http.middlewares.monitoring-strip.stripprefix.prefixes=/monitoring
+      - traefik.http.services.monitoring.loadbalancer.server.port=8084
+      # Swagger UI and the OpenAPI JSON are public: no jwt-auth here, only the /monitoring prefix is stripped
+      - traefik.http.routers.monitoring-docs.rule=PathPrefix(`/monitoring/swagger-ui`) || PathPrefix(`/monitoring/v3/api-docs`)
+      - traefik.http.routers.monitoring-docs.entrypoints=web
+      - traefik.http.routers.monitoring-docs.middlewares=monitoring-strip
+
   frontend:
     build: ./frontend
     networks:
@@ -169,7 +275,7 @@ services:
       - traefik.enable=true
       - traefik.http.routers.frontend.rule=PathPrefix(`/`)
       - traefik.http.routers.frontend.entrypoints=web
-      # lowest priority: /users, /devices and /auth win, everything else goes to the SPA
+      # lowest priority: /users, /devices, /monitoring and /auth win, everything else goes to the SPA
       - traefik.http.routers.frontend.priority=1
       - traefik.http.services.frontend.loadbalancer.server.port=80
 
@@ -177,6 +283,7 @@ volumes:
   user-pgdata:
   device-pgdata:
   auth-pgdata:
+  monitoring-pgdata:
 
 networks:
   app-network:

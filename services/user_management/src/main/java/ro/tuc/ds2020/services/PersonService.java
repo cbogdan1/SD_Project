@@ -3,18 +3,16 @@ package ro.tuc.ds2020.services;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClientException;
-import org.springframework.web.client.RestTemplate;
-import ro.tuc.common.EndpointPaths;
-import ro.tuc.common.handlers.exceptions.model.CustomException;
+import org.springframework.transaction.annotation.Transactional;
+import ro.tuc.common.events.SyncEvent;
+import ro.tuc.common.events.SyncEventType;
 import ro.tuc.common.handlers.exceptions.model.ResourceNotFoundException;
 import ro.tuc.ds2020.dtos.PersonDTO;
 import ro.tuc.ds2020.dtos.PersonDetailsDTO;
 import ro.tuc.ds2020.dtos.builders.PersonBuilder;
 import ro.tuc.ds2020.entities.Person;
+import ro.tuc.ds2020.kafka.SyncEventPublisher;
 import ro.tuc.ds2020.repositories.PersonRepository;
 
 import java.util.List;
@@ -25,19 +23,12 @@ import java.util.stream.Collectors;
 public class PersonService {
     private static final Logger LOGGER = LoggerFactory.getLogger(PersonService.class);
     private final PersonRepository personRepository;
-    private final RestTemplate restTemplate;
-    private final String authServiceUrl;
-    private final String deviceServiceUrl;
+    private final SyncEventPublisher syncEventPublisher;
 
     @Autowired
-    public PersonService(PersonRepository personRepository,
-                         RestTemplate restTemplate,
-                         @Value("${services.auth.url}") String authServiceUrl,
-                         @Value("${services.device.url}") String deviceServiceUrl) {
+    public PersonService(PersonRepository personRepository, SyncEventPublisher syncEventPublisher) {
         this.personRepository = personRepository;
-        this.restTemplate = restTemplate;
-        this.authServiceUrl = authServiceUrl;
-        this.deviceServiceUrl = deviceServiceUrl;
+        this.syncEventPublisher = syncEventPublisher;
     }
 
     public List<PersonDTO> findPersons() {
@@ -51,22 +42,20 @@ public class PersonService {
         return PersonBuilder.toPersonDetailsDTO(getOrThrow(id));
     }
 
-    /** Saves the person in the User DB first, then tells device-service to add the id to its app_user table. */
-    public UUID insert(PersonDetailsDTO personDTO) {
-        Person person = PersonBuilder.toEntity(personDTO);
-        person = personRepository.save(person);
-        LOGGER.debug("Person with id {} was inserted in db", person.getId());
-        String userPath = EndpointPaths.USER_ID.replace("{userId}", person.getId().toString());
-        try {
-            restTemplate.postForEntity(deviceServiceUrl + EndpointPaths.DEVICE + userPath, null, Void.class);
-        } catch (RestClientException e) {
-            // device-service did not get the id: delete the person again, so both databases stay the same
-            LOGGER.error("Could not add person {} to device-service, person not saved", person.getId(), e);
-            personRepository.delete(person);
-            throw new CustomException("Could not add the user to device-service",
-                    HttpStatus.SERVICE_UNAVAILABLE, Person.class.getSimpleName(), List.of(e.getMessage()));
+    /**
+     * USER_CREATED event from auth-service: saves the person with the same id as the login.
+     * The profile was already validated by auth-service. Kafka can deliver an event twice, and auth-service
+     * re-sends the admin's event on every start, so a person that already exists is skipped.
+     * Nothing is published here: the event that created the person is already on the topic.
+     */
+    public void insert(SyncEvent event) {
+        if (personRepository.existsById(event.getId())) {
+            LOGGER.info("Person {} already exists, USER_CREATED skipped", event.getId());
+            return;
         }
-        return person.getId();
+        personRepository.save(new Person(event.getId(), event.getUsername(),
+                event.getName(), event.getAddress(), event.getAge()));
+        LOGGER.info("Person {} ({}) was inserted in db", event.getId(), event.getUsername());
     }
 
     public PersonDetailsDTO update(UUID id, PersonDetailsDTO personDTO) {
@@ -79,21 +68,14 @@ public class PersonService {
     }
 
     /**
-     * Removes the login (auth-service) and the user id from app_user (device-service, its devices become unassigned)
-     * first, so a failure there leaves the person intact.
+     * Deletes the person, then publishes USER_DELETED: auth-service deletes the login, device-service removes the id
+     * from app_user (the user's devices become unassigned) and monitoring-service forgets the owner.
+     * If Kafka is down, publish() throws and @Transactional rolls back the delete, so the user is kept (503).
      */
+    @Transactional
     public void delete(UUID id) {
-        Person person = getOrThrow(id);
-        String userPath = EndpointPaths.USER_ID.replace("{userId}", id.toString());
-        try {
-            restTemplate.delete(authServiceUrl + EndpointPaths.CREDENTIALS + userPath);
-            restTemplate.delete(deviceServiceUrl + EndpointPaths.DEVICE + userPath);
-        } catch (RestClientException e) {
-            LOGGER.error("Cleanup for person {} failed, person not deleted", id, e);
-            throw new CustomException("Could not clean up linked credentials/devices",
-                    HttpStatus.SERVICE_UNAVAILABLE, Person.class.getSimpleName(), List.of(e.getMessage()));
-        }
-        personRepository.delete(person);
+        personRepository.delete(getOrThrow(id));
+        syncEventPublisher.publish(new SyncEvent(SyncEventType.USER_DELETED, id, null));
     }
 
     private Person getOrThrow(UUID id) {
